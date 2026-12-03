@@ -1,19 +1,26 @@
-// sleep-tray.cs — 系统睡眠设置托盘工具（笔记本专用）
+// sleep-tray.cs — 睡眠托盘（v2：自绘托盘窗口，解决管理员进程点击无响应）
+//
 // 功能：
-//   左键单击托盘图标 → 弹出菜单，单选「插电时多久后睡眠」（从不/15m/30m/1h/2h/3h/5h）
-//   右键单击 → 菜单（开机自启开关、打开电源设置、退出）
-// 机制：
-//   通过 powercfg /setacvalueindex 修改当前电源方案的 AC（交流/插电）睡眠超时，
-//   与 Windows「设置 > 系统 > 电源」显示的是同一个值。电池（DC）值只读不改。
-//   开机自启 = 计划任务 \SleepTrayPower（登录时触发、最高权限），关闭自启即删除任务。
-//   启动时若非管理员则自动提权重启（仅首次弹一次 UAC，之后始终零弹窗）。
-// 编译（C# 5 语法，系统自带 csc，无需任何 SDK）：
-//   C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /optimize+ /out:sleep-tray.exe sleep-tray.cs
+//   左键单击托盘图标 → 弹出菜单：插电（AC）下多久后睡眠（从不/15m/30m/1h/2h/3h/5h）
+//   右键单击托盘图标 → 菜单：开机自动启动（勾选/取消）・打开 Windows 电源设置・退出
+//
+// 关键机制：
+//   1. 电源值通过 powercfg /setacvalueindex 修改当前方案的 AC 睡眠超时（与系统设置同一值），
+//      电池（DC）值只读，永不修改。
+//   2. 程序以管理员运行（改电源需要管理员权限）；为避免 UIPI 拦截 explorer 发来的托盘消息，
+//      自建隐藏窗口并用 ChangeWindowMessageFilterEx 放行托盘消息，点击才能响应。
+//   3. 开机自启 = 计划任务 \SleepTrayPower（登录触发、最高权限、电池可用、无执行时限）。
+//      勾选创建任务，取消删除任务并退出程序（没开自启就不该有托盘）。
+//
+// 编译（需 app.ico 与源码同目录）：
+//   C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /optimize+
+//     /win32icon:app.ico /resource:app.ico,app.ico /out:sleep-tray.exe sleep-tray.cs
 
 using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -22,31 +29,89 @@ using System.Windows.Forms;
 
 static class SleepTray
 {
+    // ---------- 常量 ----------
+    const string TASK_NAME = "SleepTrayPower";
+    const string TASK_PATH = @"\SleepTrayPower";
+    const string SUB_SLEEP = "238c9fa8-0aad-41ed-83f4-97be242c8f20";
+    const string STANDBYIDLE = "29f6c1db-86da-48c5-9fdb-f2b67b1f44da";
+    static readonly string REG_POWER = @"SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes";
+
+    const int WM_USER = 0x0400;
+    const int WM_TRAY = WM_USER + 1;   // 托盘回调消息（需放行，否则管理员进程收不到）
+    const int WM_PING = WM_USER + 2;   // 自检用（外部投递，验证消息通道）
+    const int WM_LBUTTONUP = 0x0202;
+    const int WM_RBUTTONUP = 0x0205;
+
+    const uint NIM_ADD = 0, NIM_MODIFY = 1, NIM_DELETE = 2;
+    const uint NIF_MESSAGE = 1, NIF_ICON = 2, NIF_TIP = 4, NIF_INFO = 0x10;
+    const uint NIIF_INFO = 1, NIIF_ERROR = 3;
+    const uint MSGFLT_ALLOW = 1;
+
+    static readonly int[] SECS = { 0, 900, 1800, 3600, 7200, 10800, 18000 };
+    static readonly string[] LABELS = { "从不", "15 分钟", "30 分钟", "1 小时", "2 小时", "3 小时", "5 小时" };
+
     // ---------- P/Invoke ----------
     [DllImport("shell32.dll")]
     static extern bool IsUserAnAdmin();
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-    static extern IntPtr ShellExecute(IntPtr hwnd, string lpOperation, string lpFile, string lpParameters, string lpDirectory, int nShowCmd);
+    static extern IntPtr ShellExecute(IntPtr hwnd, string op, string file, string args, string dir, int show);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    static extern bool Shell_NotifyIcon(uint msg, ref NOTIFYICONDATA data);
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern bool ChangeWindowMessageFilterEx(IntPtr hwnd, uint msg, uint action, IntPtr p);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern uint RegisterWindowMessage(string name);
     [DllImport("user32.dll")]
     static extern bool DestroyIcon(IntPtr hIcon);
 
-    const string TASK_NAME = "SleepTrayPower";
-    const string TASK_PATH = @"\SleepTrayPower";
-    const string SUB_SLEEP = "238c9fa8-0aad-41ed-83f4-97be242c8f20";   // 睡眠
-    const string STANDBYIDLE = "29f6c1db-86da-48c5-9fdb-f2b67b1f44da"; // 睡眠超时（STANDBYIDLE）
-    static readonly string REG_POWER = @"SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes";
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct NOTIFYICONDATA
+    {
+        public int cbSize;
+        public IntPtr hWnd;
+        public uint uID;
+        public uint uFlags;
+        public uint uCallbackMessage;
+        public IntPtr hIcon;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string szTip;
+        public uint dwState;
+        public uint dwStateMask;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string szInfo;
+        public uint uTimeoutOrVersion;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string szInfoTitle;
+        public uint dwInfoFlags;
+        public Guid guidItem;
+        public IntPtr hBalloonIcon;
+    }
 
-    static readonly int[] SECS = { 0, 900, 1800, 3600, 7200, 10800, 18000 }; // 从不/15m/30m/1h/2h/3h/5h
-    static readonly string[] LABELS = { "从不", "15 分钟", "30 分钟", "1 小时", "2 小时", "3 小时", "5 小时" };
-
+    // ---------- 状态 ----------
     static string ExePath { get { return Application.ExecutablePath; } }
-    static NotifyIcon notifyIcon;
-    static ContextMenuStrip menu;
+    static TrayForm form;
+    static ContextMenuStrip leftMenu, rightMenu;
     static ToolStripMenuItem itemStatus;
     static ToolStripMenuItem itemAutostart;
     static ToolStripMenuItem[] itemChoices;
+    static Icon trayIcon;
+    static uint taskbarCreatedMsg;
+    static readonly string LogPath = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SleepTray", "events.log");
 
-    // ---------- 进程执行辅助 ----------
+    // ---------- 日志（便于远程排障） ----------
+    static void Log(string msg)
+    {
+        try
+        {
+            string dir = Path.GetDirectoryName(LogPath);
+            if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            FileInfo fi = new FileInfo(LogPath);
+            if (fi.Exists && fi.Length > 200 * 1024) File.Delete(LogPath);
+            File.AppendAllText(LogPath,
+                DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " + msg + "\r\n", Encoding.UTF8);
+        }
+        catch { }
+    }
+
+    // ---------- 进程执行 ----------
     static int RunProc(string file, string args, out string stdout)
     {
         var psi = new ProcessStartInfo(file, args);
@@ -66,7 +131,7 @@ static class SleepTray
         }
     }
 
-    // ---------- powercfg 读写 ----------
+    // ---------- powercfg ----------
     static string GetActiveSchemeGuid()
     {
         string output;
@@ -78,8 +143,7 @@ static class SleepTray
 
     static bool TryReadPowerValues(out int acSec, out int dcSec)
     {
-        // 首选：解析 powercfg /query 的生效值
-        // 输出依次为：最小值 / 最大值 / 增量 / 当前交流值 / 当前直流值 —— 取最后两个
+        // powercfg /query 输出：最小值/最大值/增量/当前AC/当前DC —— 取最后两个
         acSec = -1; dcSec = -1;
         string o;
         int code = RunProc("powercfg", "/query SCHEME_CURRENT SUB_SLEEP STANDBYIDLE", out o);
@@ -93,7 +157,6 @@ static class SleepTray
                 return true;
             }
         }
-        // 回退：注册表用户层覆盖（DC 可能缺省，取不到就保持 -1 = 未知）
         string g = GetActiveSchemeGuid();
         if (g == null) return false;
         string keyPath = REG_POWER + "\\" + g + "\\" + SUB_SLEEP + "\\" + STANDBYIDLE;
@@ -114,25 +177,20 @@ static class SleepTray
         string o1, o2;
         int c1 = RunProc("powercfg", "/setacvalueindex SCHEME_CURRENT SUB_SLEEP STANDBYIDLE " + sec, out o1);
         int c2 = RunProc("powercfg", "/setactive SCHEME_CURRENT", out o2);
-        if (c1 != 0 || c2 != 0)
-        {
-            err = o1 + " " + o2;
-            return false;
-        }
+        if (c1 != 0 || c2 != 0) { err = o1 + " " + o2; return false; }
         return true;
     }
 
     static string FormatDuration(int sec)
     {
         if (sec <= 0) return "从不";
-        for (int i = 0; i < SECS.Length; i++)
-            if (SECS[i] == sec) return LABELS[i];
+        for (int i = 0; i < SECS.Length; i++) if (SECS[i] == sec) return LABELS[i];
         if (sec % 3600 == 0) return (sec / 3600) + " 小时";
         if (sec % 60 == 0) return (sec / 60) + " 分钟";
         return sec + " 秒";
     }
 
-    // ---------- 计划任务：开机自启 ----------
+    // ---------- 计划任务 ----------
     static bool TaskExists()
     {
         string o;
@@ -147,8 +205,6 @@ static class SleepTray
     static bool CreateTask(out string err)
     {
         err = "";
-        // 用 XML 注册任务：schtasks 命令行版默认「电池模式禁用/停止」+ 72h 执行时限（3 天后杀托盘），
-        // 笔记本上不可接受。XML 显式关闭这两项。
         string xmlPath = Path.Combine(Path.GetTempPath(), "sleep-tray-autostart.xml");
         try
         {
@@ -193,15 +249,8 @@ static class SleepTray
             if (c != 0) { err = o; return false; }
             return true;
         }
-        catch (Exception ex)
-        {
-            err = ex.Message;
-            return false;
-        }
-        finally
-        {
-            try { if (File.Exists(xmlPath)) File.Delete(xmlPath); } catch { }
-        }
+        catch (Exception ex) { err = ex.Message; return false; }
+        finally { try { if (File.Exists(xmlPath)) File.Delete(xmlPath); } catch { } }
     }
 
     static bool DeleteTask(out string err)
@@ -214,153 +263,216 @@ static class SleepTray
     }
 
     // ---------- 托盘图标 ----------
-    static Icon BuildIcon()
+    static Icon LoadTrayIcon()
     {
-        using (Bitmap bmp = new Bitmap(32, 32))
+        try
         {
-            using (Graphics g = Graphics.FromImage(bmp))
+            Assembly asm = Assembly.GetExecutingAssembly();
+            using (Stream s = asm.GetManifestResourceStream("app.ico"))
             {
-                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-                Color bg = Color.FromArgb(36, 40, 59);      // 深蓝表面
-                Color moon = Color.FromArgb(255, 214, 140); // 暖黄月亮
-                using (SolidBrush b = new SolidBrush(bg))
-                    g.FillEllipse(b, 0, 0, 32, 32);
-                using (SolidBrush b = new SolidBrush(moon))
-                    g.FillEllipse(b, 6, 6, 20, 20);         // 满月
-                using (SolidBrush b = new SolidBrush(bg))
-                    g.FillEllipse(b, 11, 2, 21, 21);        // 偏移覆盖 → 月牙
-            }
-            IntPtr hicon = bmp.GetHicon();
-            using (Icon tmp = Icon.FromHandle(hicon))
-            {
-                Icon ico = (Icon)tmp.Clone();
-                DestroyIcon(hicon);
-                return ico;
+                if (s != null) return new Icon(s, SystemInformation.SmallIconSize);
             }
         }
+        catch { }
+        try
+        {
+            Icon ico = Icon.ExtractAssociatedIcon(ExePath);
+            if (ico != null) return new Icon(ico, SystemInformation.SmallIconSize);
+        }
+        catch { }
+        return SystemIcons.Application;
     }
 
-    static void ApplyCheckmarks(int acSec, bool taskExists)
+    static void AddTrayIcon()
     {
-        bool match = false;
-        for (int i = 0; i < itemChoices.Length; i++)
-        {
-            bool chk = (acSec == SECS[i]);
-            itemChoices[i].Checked = chk;
-            if (chk) match = true;
-        }
-        if (!match && acSec >= 0)
-        {
-            // 当前值不在预设里：额外显示一个灰勾选项
-            if (itemChoices.Length > 0) itemChoices[itemChoices.Length - 1].Checked = false;
-            itemStatus.Text = "插电：" + FormatDuration(acSec) + "（非预设值） · 电池：只读";
-        }
-        itemAutostart.Checked = taskExists;
+        if (trayIcon == null) trayIcon = LoadTrayIcon();
+        NOTIFYICONDATA d = new NOTIFYICONDATA();
+        d.cbSize = Marshal.SizeOf(typeof(NOTIFYICONDATA));
+        d.hWnd = form.Handle;
+        d.uID = 1;
+        d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        d.uCallbackMessage = WM_TRAY;
+        d.hIcon = trayIcon.Handle;
+        d.szTip = "睡眠托盘 — 左键设置插电睡眠时间";
+        bool ok = Shell_NotifyIcon(NIM_ADD, ref d);
+        Log("NIM_ADD ok=" + ok);
     }
 
+    static void RemoveTrayIcon()
+    {
+        NOTIFYICONDATA d = new NOTIFYICONDATA();
+        d.cbSize = Marshal.SizeOf(typeof(NOTIFYICONDATA));
+        d.hWnd = form.Handle;
+        d.uID = 1;
+        Shell_NotifyIcon(NIM_DELETE, ref d);
+    }
+
+    static void ShowBalloon(string msg, bool err)
+    {
+        NOTIFYICONDATA d = new NOTIFYICONDATA();
+        d.cbSize = Marshal.SizeOf(typeof(NOTIFYICONDATA));
+        d.hWnd = form.Handle;
+        d.uID = 1;
+        d.uFlags = NIF_INFO;
+        d.szInfoTitle = "睡眠托盘";
+        d.szInfo = msg;
+        d.dwInfoFlags = err ? NIIF_ERROR : NIIF_INFO;
+        d.uTimeoutOrVersion = 3000;
+        Shell_NotifyIcon(NIM_MODIFY, ref d);
+    }
+
+    // ---------- 菜单 ----------
     static void RefreshUi(out int acSec, out int dcSec, out bool taskExists)
     {
         acSec = -1; dcSec = -1;
         TryReadPowerValues(out acSec, out dcSec);
         taskExists = TaskExists();
 
-        string status = "插电：";
-        status += (acSec >= 0) ? FormatDuration(acSec) : "读取失败";
-        status += " · 电池：";
-        status += (dcSec >= 0) ? FormatDuration(dcSec) : "读取失败";
-        status += "（只读）";
+        string status = "插电：" + ((acSec >= 0) ? FormatDuration(acSec) : "读取失败");
+        status += " · 电池：" + ((dcSec >= 0) ? FormatDuration(dcSec) : "读取失败") + "（只读）";
         itemStatus.Text = status;
-        ApplyCheckmarks(acSec, taskExists);
+
+        for (int i = 0; i < itemChoices.Length; i++)
+            itemChoices[i].Checked = (acSec == SECS[i]);
+        itemAutostart.Checked = taskExists;
     }
 
-    static void ShowBalloon(string msg, bool err)
+    static void BuildMenus()
     {
-        notifyIcon.ShowBalloonTip(2500, err ? "睡眠托盘" : "睡眠托盘", msg,
-            err ? ToolTipIcon.Error : ToolTipIcon.Info);
-    }
-
-    // ---------- 菜单 ----------
-    static void BuildMenu()
-    {
-        menu = new ContextMenuStrip();
-        menu.Opening += delegate(object s, System.ComponentModel.CancelEventArgs e)
+        // 左键菜单：睡眠时间
+        leftMenu = new ContextMenuStrip();
+        leftMenu.ShowImageMargin = false;
+        leftMenu.Opening += delegate
         {
-            int ac, dc; bool t;
-            RefreshUi(out ac, out dc, out t);
+            try { int ac, dc; bool t; RefreshUi(out ac, out dc, out t); } catch { }
         };
-
         itemStatus = new ToolStripMenuItem("插电：读取中…");
         itemStatus.Enabled = false;
-        menu.Items.Add(itemStatus);
-        menu.Items.Add(new ToolStripSeparator());
+        leftMenu.Items.Add(itemStatus);
+        leftMenu.Items.Add(new ToolStripSeparator());
 
         itemChoices = new ToolStripMenuItem[SECS.Length];
         for (int i = 0; i < SECS.Length; i++)
         {
             int sec = SECS[i];
             ToolStripMenuItem it = new ToolStripMenuItem(LABELS[i]);
-            it.Tag = sec;
-            int idx = i; // 闭包变量
-            it.Click += delegate(object s, EventArgs e)
+            it.Click += delegate
             {
                 string err;
-                if (SetACValue((int)it.Tag, out err))
+                if (SetACValue(sec, out err))
                 {
-                    int ac, dc; bool t;
-                    TryReadPowerValues(out ac, out dc);
-                    RefreshUi(out ac, out dc, out t);
-                    ShowBalloon("已设置：插电 " + FormatDuration((int)it.Tag) + " 后睡眠", false);
+                    Log("set ac=" + sec + " ok");
+                    ShowBalloon("已设置：插电 " + FormatDuration(sec) + " 后睡眠", false);
                 }
                 else
                 {
-                    ShowBalloon("设置失败：\n" + err, true);
+                    Log("set ac=" + sec + " failed: " + err);
+                    ShowBalloon("设置失败：" + err, true);
                 }
             };
             itemChoices[i] = it;
-            menu.Items.Add(it);
+            leftMenu.Items.Add(it);
         }
 
-        menu.Items.Add(new ToolStripSeparator());
+        // 右键菜单：自启 / 电源设置 / 退出
+        rightMenu = new ContextMenuStrip();
+        rightMenu.ShowImageMargin = false;
+        rightMenu.Opening += delegate
+        {
+            try { itemAutostart.Checked = TaskExists(); } catch { }
+        };
 
         itemAutostart = new ToolStripMenuItem("开机自动启动");
-        itemAutostart.CheckOnClick = false;
-        itemAutostart.Click += delegate(object s, EventArgs e)
+        itemAutostart.Click += delegate
         {
             bool exists = TaskExists();
             string err;
-            bool ok;
-            if (exists)
-                ok = DeleteTask(out err);
-            else
-                ok = CreateTask(out err);
-            if (ok)
+            bool ok = exists ? DeleteTask(out err) : CreateTask(out err);
+            if (!ok)
             {
-                itemAutostart.Checked = !exists;
-                ShowBalloon(exists ? "已关闭开机自启，下次登录将不再出现" : "已开启开机自启（登录时自动运行）", false);
+                Log("autostart toggle failed: " + err);
+                ShowBalloon("开关失败：" + err, true);
+                return;
+            }
+            itemAutostart.Checked = !exists;
+            Log("autostart -> " + (!exists));
+            if (exists)
+            {
+                // 关闭自启 = 本程序不该存在：提示后退出
+                ShowBalloon("已关闭开机自启，程序即将退出", false);
+                System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
+                t.Interval = 1500;
+                t.Tick += delegate { t.Stop(); ExitApp(); };
+                t.Start();
             }
             else
             {
-                ShowBalloon("开关失败：\n" + err, true);
+                ShowBalloon("已开启开机自启（登录时自动运行）", false);
             }
         };
-        menu.Items.Add(itemAutostart);
+        rightMenu.Items.Add(itemAutostart);
 
         ToolStripMenuItem mOpen = new ToolStripMenuItem("打开 Windows 电源设置");
-        mOpen.Click += delegate(object s, EventArgs e) { Process.Start("ms-settings:power"); };
-        menu.Items.Add(mOpen);
+        mOpen.Click += delegate { try { Process.Start("ms-settings:power"); } catch { } };
+        rightMenu.Items.Add(mOpen);
 
-        menu.Items.Add(new ToolStripSeparator());
+        rightMenu.Items.Add(new ToolStripSeparator());
         ToolStripMenuItem mExit = new ToolStripMenuItem("退出");
-        mExit.Click += delegate(object s, EventArgs e)
-        {
-            notifyIcon.Visible = false;
-            notifyIcon.Dispose();
-            Application.Exit();
-        };
-        menu.Items.Add(mExit);
+        mExit.Click += delegate { ExitApp(); };
+        rightMenu.Items.Add(mExit);
     }
 
-    // ---------- 自检模式（无 UI，供远程验证） ----------
+    static void ShowMenu(ContextMenuStrip m)
+    {
+        // 延迟到当前消息处理完再弹菜单，避免菜单被同一次点击立刻关掉
+        form.BeginInvoke((MethodInvoker)delegate
+        {
+            try
+            {
+                if (m.Visible) { m.Close(); return; }
+                m.Show(Cursor.Position);
+            }
+            catch (Exception ex) { Log("menu show failed: " + ex.Message); }
+        });
+    }
+
+    static void ExitApp()
+    {
+        try { RemoveTrayIcon(); } catch { }
+        try { if (trayIcon != null) { trayIcon.Dispose(); trayIcon = null; } } catch { }
+        Log("exit");
+        Application.Exit();
+    }
+
+    // ---------- 隐藏窗口 ----------
+    class TrayForm : Form
+    {
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WM_TRAY)
+            {
+                int lp = m.LParam.ToInt32();
+                Log("tray msg lParam=0x" + lp.ToString("X4"));
+                if (lp == WM_LBUTTONUP) ShowMenu(leftMenu);
+                else if (lp == WM_RBUTTONUP) ShowMenu(rightMenu);
+                return;
+            }
+            if (m.Msg == WM_PING)
+            {
+                Log("ping received");
+                return;
+            }
+            if (taskbarCreatedMsg != 0 && (uint)m.Msg == taskbarCreatedMsg)
+            {
+                Log("taskbar created, re-add icon");
+                AddTrayIcon();
+                return;
+            }
+            base.WndProc(ref m);
+        }
+    }
+
+    // ---------- 自检 ----------
     static int CheckMode()
     {
         try { Console.OutputEncoding = Encoding.UTF8; } catch { }
@@ -375,16 +487,12 @@ static class SleepTray
         Console.WriteLine("ac_seconds=" + ac);
         Console.WriteLine("dc_seconds=" + dc);
         Console.WriteLine("autostart_task=" + task);
-        if (isAdmin)
+        if (isAdmin && ac >= 0)
         {
-            // 幂等写回验证：把 AC 写回当前值，行为零变化，只验权限通道
-            if (ac >= 0)
-            {
-                string err;
-                bool ok = SetACValue(ac, out err);
-                Console.WriteLine("writeback_same_value_ok=" + ok);
-                Console.WriteLine("writeback_err=" + (ok ? "" : err));
-            }
+            string err;
+            bool ok = SetACValue(ac, out err);
+            Console.WriteLine("writeback_same_value_ok=" + ok);
+            Console.WriteLine("writeback_err=" + (ok ? "" : err));
         }
         return 0;
     }
@@ -393,51 +501,51 @@ static class SleepTray
     [STAThread]
     static int Main(string[] args)
     {
-        if (args.Length > 0 && args[0] == "-check")
-            return CheckMode();
+        if (args.Length > 0 && args[0] == "-check") return CheckMode();
 
-        // 非管理员 → 提权重启（首次 UAC 一次；之后开机由计划任务拉起，已是管理员，零弹窗）
-        // 注意：此判断必须在互斥锁之前，否则父进程未退出时提权子进程拿不到锁会直接退出
+        // 非管理员 → 提权重启（首次 UAC 一次；之后开机由计划任务拉起，已是管理员）
         if (!IsUserAnAdmin())
         {
             IntPtr r = ShellExecute(IntPtr.Zero, "runas", ExePath, "", null, 1);
             if ((int)r <= 32)
-                MessageBox.Show("需要管理员权限才能修改电源设置。\n本次未授予，程序未启动。", "睡眠托盘",
-                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show("需要管理员权限才能修改电源设置。\n本次未授予，程序未启动。",
+                    "睡眠托盘", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return 0;
         }
 
-        // 单实例
         bool first;
         using (Mutex m = new Mutex(true, "SleepTrayPower.SingleInstance", out first))
         {
             if (!first) return 0;
-
             try
             {
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
+                Log("start");
 
-                BuildMenu();
+                form = new TrayForm();
+                form.Text = "SleepTrayHiddenWindow";   // 便于外部定位（排障用）
+                form.ShowInTaskbar = false;
+                form.FormBorderStyle = FormBorderStyle.None;
+                // 不调用 Show()：访问 Handle 即创建不可见窗口，用于接收托盘消息
+                IntPtr formHandle = form.Handle;
 
-                notifyIcon = new NotifyIcon();
-                notifyIcon.Icon = BuildIcon();
-                notifyIcon.Text = "睡眠托盘 — 插电睡眠时间设置";
-                notifyIcon.Visible = true;
-                notifyIcon.MouseClick += delegate(object s, MouseEventArgs e)
-                {
-                    if (e.Button == MouseButtons.Left && e.Clicks == 1)
-                        menu.Show(Control.MousePosition);
-                };
+                // 放行托盘消息（管理员进程默认收不到 explorer 发来的 WM_USER 消息）
+                taskbarCreatedMsg = RegisterWindowMessage("TaskbarCreated");
+                ChangeWindowMessageFilterEx(formHandle, (uint)WM_TRAY, MSGFLT_ALLOW, IntPtr.Zero);
+                ChangeWindowMessageFilterEx(formHandle, (uint)WM_PING, MSGFLT_ALLOW, IntPtr.Zero);
+                if (taskbarCreatedMsg != 0)
+                    ChangeWindowMessageFilterEx(formHandle, taskbarCreatedMsg, MSGFLT_ALLOW, IntPtr.Zero);
 
-                int ac0, dc0; bool t0;
-                RefreshUi(out ac0, out dc0, out t0);
+                BuildMenus();
+                AddTrayIcon();
 
                 Application.Run();
             }
             catch (Exception ex)
             {
-                try { MessageBox.Show("运行出错：\n" + ex.Message, "睡眠托盘", MessageBoxButtons.OK, MessageBoxIcon.Error); } catch { }
+                Log("fatal: " + ex);
+                try { MessageBox.Show("运行出错：\n" + ex.Message, "睡眠托盘"); } catch { }
             }
             return 0;
         }

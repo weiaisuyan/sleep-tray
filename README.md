@@ -10,6 +10,8 @@
 
 ## 实现原理
 
+- 托盘为自绘 `Shell_NotifyIcon` 隐藏窗口（非 WinForms NotifyIcon）。程序以管理员运行，Windows 的 UIPI 会拦截 explorer（普通权限）发来的 `WM_USER` 消息导致点击无响应；程序对托盘消息调用 `ChangeWindowMessageFilterEx` 放行，左右键点击才能正常触发。
+
 - 走 Windows 官方 `powercfg` 接口（Win32 `PowerWriteACValueIndex` 的命令行封装），修改当前电源方案的 `SUB_SLEEP\STANDBYIDLE` 的 **AC** 值，与「设置 > 系统 > 电源和电池」显示的是同一个值。
 - 电池（DC）值只读显示，永不修改。
 - 修改后调用 `/setactive SCHEME_CURRENT` 立即生效。

@@ -22,6 +22,7 @@ using System.Drawing;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Drawing.Drawing2D;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -293,7 +294,12 @@ static class SleepTray
         d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         d.uCallbackMessage = WM_TRAY;
         d.hIcon = trayIcon.Handle;
-        d.szTip = "睡眠托盘 — 左键设置插电睡眠时间";
+        int acNow, dcNow;
+        string tip = "睡眠托盘";
+        if (TryReadPowerValues(out acNow, out dcNow) && acNow >= 0)
+            tip += " · 插电 " + FormatDuration(acNow);
+        tip += " · 左键设置";
+        d.szTip = tip.Length > 127 ? tip.Substring(0, 127) : tip;
         bool ok = Shell_NotifyIcon(NIM_ADD, ref d);
         Log("NIM_ADD ok=" + ok);
     }
@@ -328,8 +334,8 @@ static class SleepTray
         TryReadPowerValues(out acSec, out dcSec);
         taskExists = TaskExists();
 
-        string status = "插电：" + ((acSec >= 0) ? FormatDuration(acSec) : "读取失败");
-        status += " · 电池：" + ((dcSec >= 0) ? FormatDuration(dcSec) : "读取失败") + "（只读）";
+        string status = "当前：插电 " + ((acSec >= 0) ? FormatDuration(acSec) : "读取失败");
+        status += " · 电池 " + ((dcSec >= 0) ? FormatDuration(dcSec) : "读取失败");
         itemStatus.Text = status;
 
         for (int i = 0; i < itemChoices.Length; i++)
@@ -337,17 +343,177 @@ static class SleepTray
         itemAutostart.Checked = taskExists;
     }
 
+    // ===== 深色菜单配色（东京夜基线）=====
+    static readonly Color CPanel = Color.FromArgb(26, 27, 38);      // #1a1b26 底
+    static readonly Color CHover = Color.FromArgb(36, 40, 59);      // #24283b 悬停
+    static readonly Color CEdge = Color.FromArgb(51, 58, 87);       // 分隔线/描边
+    static readonly Color CText = Color.FromArgb(169, 177, 214);    // #a9b1d6 正文
+    static readonly Color CDim = Color.FromArgb(110, 117, 143);     // 次要文字
+    static readonly Color CBlue = Color.FromArgb(122, 162, 247);    // #7aa2f7 强调
+    static readonly Color CGreen = Color.FromArgb(158, 206, 106);   // #9ece6a 对勾
+    static readonly Color CCheckBg = Color.FromArgb(44, 53, 75);    // 选中项底色
+
+    class TrayColorTable : ProfessionalColorTable
+    {
+        public override Color ToolStripDropDownBackground { get { return CPanel; } }
+        public override Color ImageMarginGradientBegin { get { return CPanel; } }
+        public override Color ImageMarginGradientMiddle { get { return CPanel; } }
+        public override Color ImageMarginGradientEnd { get { return CPanel; } }
+        public override Color MenuBorder { get { return CEdge; } }
+        public override Color MenuItemBorder { get { return CEdge; } }
+        public override Color MenuItemSelected { get { return CHover; } }
+        public override Color MenuItemSelectedGradientBegin { get { return CHover; } }
+        public override Color MenuItemSelectedGradientEnd { get { return CHover; } }
+        public override Color MenuItemPressedGradientBegin { get { return CHover; } }
+        public override Color MenuItemPressedGradientEnd { get { return CHover; } }
+        public override Color SeparatorDark { get { return CEdge; } }
+        public override Color SeparatorLight { get { return CEdge; } }
+    }
+
+    class TrayRenderer : ToolStripProfessionalRenderer
+    {
+        public TrayRenderer() : base(new TrayColorTable())
+        {
+            RoundedEdges = false;
+        }
+
+        protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
+        {
+            using (SolidBrush b = new SolidBrush(CPanel)) e.Graphics.FillRectangle(b, e.AffectedBounds);
+        }
+
+        protected override void OnRenderImageMargin(ToolStripRenderEventArgs e) { /* 不画渐变边距 */ }
+
+        protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
+        {
+            using (Pen p = new Pen(CEdge, 1f)) e.Graphics.DrawRectangle(p, 0, 0, e.ToolStrip.Width - 1, e.ToolStrip.Height - 1);
+        }
+
+        protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
+        {
+            ToolStripMenuItem item = e.Item as ToolStripMenuItem;
+            Rectangle r = new Rectangle(Dpi(5), 1, e.ToolStrip.Width - Dpi(10), e.Item.Height - 2);
+            if (item != null && item.Checked)
+            {
+                using (SolidBrush b = new SolidBrush(CCheckBg)) e.Graphics.FillRectangle(b, r);
+            }
+            if (e.Item.Selected && e.Item.Enabled)
+            {
+                using (SolidBrush b = new SolidBrush(CHover)) e.Graphics.FillRectangle(b, r);
+                using (Pen p = new Pen(CBlue, Dpi(2))) e.Graphics.DrawLine(p, 0, e.Item.Height / 2 - Dpi(8), 0, e.Item.Height / 2 + Dpi(8));
+            }
+        }
+
+        protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+        {
+            ToolStripMenuItem item = e.Item as ToolStripMenuItem;
+            if (item == itemStatus) { e.TextColor = CBlue; base.OnRenderItemText(e); return; }
+            if (!e.Item.Enabled) e.TextColor = CDim;
+            else if (item != null && item.Checked) e.TextColor = CGreen;
+            else e.TextColor = CText;
+            base.OnRenderItemText(e);
+        }
+
+        protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
+        {
+            int y = e.Item.Height / 2;
+            using (Pen p = new Pen(CEdge, 1f)) e.Graphics.DrawLine(p, 10, y, e.ToolStrip.Width - 10, y);
+        }
+
+        protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
+        {
+            // 自绘对勾：暗绿圆底 + 绿勾
+            Rectangle r = e.ImageRectangle;
+            int d = Math.Min(r.Width, r.Height) - Dpi(2);
+            if (d < Dpi(8)) d = Dpi(14);
+            Rectangle circle = new Rectangle(r.X + (r.Width - d) / 2, r.Y + (r.Height - d) / 2, d, d);
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using (SolidBrush b = new SolidBrush(Color.FromArgb(38, 56, 30))) e.Graphics.FillEllipse(b, circle);
+            using (Pen p = new Pen(CGreen, Math.Max(1.6f, Dpi(2) * 0.9f)))
+            {
+                PointF p1 = new PointF(circle.X + d * 0.26f, circle.Y + d * 0.52f);
+                PointF p2 = new PointF(circle.X + d * 0.44f, circle.Y + d * 0.70f);
+                PointF p3 = new PointF(circle.X + d * 0.76f, circle.Y + d * 0.32f);
+                e.Graphics.DrawLines(p, new PointF[] { p1, p2, p3 });
+            }
+        }
+
+        protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
+        {
+            e.ArrowColor = CText;
+            base.OnRenderArrow(e);
+        }
+    }
+
+    static float DpiScale = 1f;
+
+    static void InitDpi()
+    {
+        try
+        {
+            using (Graphics g = Graphics.FromHwnd(IntPtr.Zero))
+                DpiScale = g.DpiX / 96f;
+            if (DpiScale < 1f) DpiScale = 1f;
+        }
+        catch { DpiScale = 1f; }
+    }
+
+    static int Dpi(int px) { return (int)Math.Round(px * DpiScale); }
+
+    static void StyleMenu(ContextMenuStrip m)
+    {
+        m.Renderer = new TrayRenderer();
+        m.Font = new Font("Microsoft YaHei UI", 9.5f);
+        m.ShowImageMargin = true;    // 必须留出勾选区域，否则没有对勾
+        m.ImageScalingSize = new Size(Dpi(18), Dpi(18));
+        m.Padding = new Padding(0, Dpi(7), 0, Dpi(7));
+        m.Opened += delegate { RoundMenu(m); };
+        m.SizeChanged += delegate { RoundMenu(m); };
+    }
+
+    [DllImport("gdi32.dll")]
+    static extern IntPtr CreateRoundRectRgn(int x1, int y1, int x2, int y2, int w, int h);
+    [DllImport("gdi32.dll")]
+    static extern bool DeleteObject(IntPtr hObject);
+
+    static void RoundMenu(ContextMenuStrip m)
+    {
+        try
+        {
+            IntPtr h = CreateRoundRectRgn(0, 0, m.Width + 1, m.Height + 1, 12, 12);
+            m.Region = Region.FromHrgn(h);
+            DeleteObject(h);
+        }
+        catch { }
+    }
+
+    static ToolStripMenuItem MakeItem(string text, string hint)
+    {
+        ToolStripMenuItem it = new ToolStripMenuItem(text);
+        it.ForeColor = CText;
+        it.Padding = new Padding(0, Dpi(5), 0, Dpi(5));
+        if (!string.IsNullOrEmpty(hint)) it.ToolTipText = hint;
+        return it;
+    }
+
     static void BuildMenus()
     {
-        // 左键菜单：睡眠时间
+        // ===== 左键菜单：睡眠时间 =====
         leftMenu = new ContextMenuStrip();
-        leftMenu.ShowImageMargin = false;
+        StyleMenu(leftMenu);
         leftMenu.Opening += delegate
         {
             try { int ac, dc; bool t; RefreshUi(out ac, out dc, out t); } catch { }
         };
-        itemStatus = new ToolStripMenuItem("插电：读取中…");
+
+        ToolStripMenuItem mTitle = MakeItem("插电后多久睡眠", null);
+        mTitle.Enabled = false;
+        mTitle.Font = new Font("Microsoft YaHei UI", 8.5f);
+        leftMenu.Items.Add(mTitle);
+
+        itemStatus = MakeItem("当前：读取中…", null);
         itemStatus.Enabled = false;
+        itemStatus.Font = new Font("Microsoft YaHei UI", 8.5f);
         leftMenu.Items.Add(itemStatus);
         leftMenu.Items.Add(new ToolStripSeparator());
 
@@ -355,13 +521,14 @@ static class SleepTray
         for (int i = 0; i < SECS.Length; i++)
         {
             int sec = SECS[i];
-            ToolStripMenuItem it = new ToolStripMenuItem(LABELS[i]);
+            ToolStripMenuItem it = MakeItem(LABELS[i], "插电后 " + LABELS[i] + " 进入睡眠");
             it.Click += delegate
             {
                 string err;
                 if (SetACValue(sec, out err))
                 {
                     Log("set ac=" + sec + " ok");
+                    AddTrayIcon();   // 刷新悬停提示里的当前值
                     ShowBalloon("已设置：插电 " + FormatDuration(sec) + " 后睡眠", false);
                 }
                 else
@@ -374,15 +541,21 @@ static class SleepTray
             leftMenu.Items.Add(it);
         }
 
-        // 右键菜单：自启 / 电源设置 / 退出
+        leftMenu.Items.Add(new ToolStripSeparator());
+        ToolStripMenuItem mHint = MakeItem("选择后立即生效", null);
+        mHint.Enabled = false;
+        mHint.Font = new Font("Microsoft YaHei UI", 8f);
+        leftMenu.Items.Add(mHint);
+
+        // ===== 右键菜单：自启 / 电源设置 / 退出 =====
         rightMenu = new ContextMenuStrip();
-        rightMenu.ShowImageMargin = false;
+        StyleMenu(rightMenu);
         rightMenu.Opening += delegate
         {
             try { itemAutostart.Checked = TaskExists(); } catch { }
         };
 
-        itemAutostart = new ToolStripMenuItem("开机自动启动");
+        itemAutostart = MakeItem("开机自动启动", "勾选后每次登录自动运行");
         itemAutostart.Click += delegate
         {
             bool exists = TaskExists();
@@ -412,12 +585,12 @@ static class SleepTray
         };
         rightMenu.Items.Add(itemAutostart);
 
-        ToolStripMenuItem mOpen = new ToolStripMenuItem("打开 Windows 电源设置");
+        ToolStripMenuItem mOpen = MakeItem("打开 Windows 电源设置", null);
         mOpen.Click += delegate { try { Process.Start("ms-settings:power"); } catch { } };
         rightMenu.Items.Add(mOpen);
 
         rightMenu.Items.Add(new ToolStripSeparator());
-        ToolStripMenuItem mExit = new ToolStripMenuItem("退出");
+        ToolStripMenuItem mExit = MakeItem("退出", null);
         mExit.Click += delegate { ExitApp(); };
         rightMenu.Items.Add(mExit);
     }
@@ -472,6 +645,86 @@ static class SleepTray
         }
     }
 
+    // ---------- UI 截图自检（锁屏/远程也能截到菜单本体） ----------
+    [DllImport("user32.dll")]
+    static extern bool PrintWindow(IntPtr hwnd, IntPtr hdc, uint flags);
+    [DllImport("user32.dll")]
+    static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+    [DllImport("user32.dll")]
+    static extern uint GetDpiForWindow(IntPtr hwnd);
+    [StructLayout(LayoutKind.Sequential)]
+    struct RECT { public int Left, Top, Right, Bottom; }
+
+    static int UiShotMode(string outDir)
+    {
+        try { Console.OutputEncoding = Encoding.UTF8; } catch { }
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+        InitDpi();
+
+        if (!Directory.Exists(outDir)) Directory.CreateDirectory(outDir);
+
+        int ac, dc; bool t;
+        form = new TrayForm();
+        form.Text = "SleepTrayHiddenWindow";
+        form.ShowInTaskbar = false;
+        form.FormBorderStyle = FormBorderStyle.None;
+        form.Handle.ToString();  // 强制创建句柄
+
+        BuildMenus();
+        RefreshUi(out ac, out dc, out t);
+
+        // 左键菜单
+        CaptureMenu(leftMenu, Path.Combine(outDir, "ui_left.png"), "插电菜单");
+
+        // 右键菜单：先把「开机自动启动」置为勾选态以便检查对勾渲染
+        itemAutostart.Checked = true;
+        CaptureMenu(rightMenu, Path.Combine(outDir, "ui_right.png"), "右键菜单");
+
+        try
+        {
+            string nl = Environment.NewLine;
+            string diag = "dpi_scale=" + DpiScale + nl
+                + "form_dpi=" + GetDpiForWindow(form.Handle) + nl
+                + "left_size=" + leftMenu.Width + "x" + leftMenu.Height + nl
+                + "screen=" + SystemInformation.PrimaryMonitorSize.Width + "x" + SystemInformation.PrimaryMonitorSize.Height;
+            File.WriteAllText(Path.Combine(outDir, "diag.txt"), diag, Encoding.UTF8);
+        }
+        catch { }
+        Console.WriteLine("dpi_scale=" + DpiScale);
+        Console.WriteLine("ui_shot_done=1");
+        return 0;
+    }
+
+    static void CaptureMenu(ContextMenuStrip m, string path, string label)
+    {
+        try
+        {
+            m.Show(new Point(200, 200));
+            Application.DoEvents();
+            Thread.Sleep(250);
+            Application.DoEvents();
+
+            RECT r;
+            GetWindowRect(m.Handle, out r);
+            int w = r.Right - r.Left, h = r.Bottom - r.Top;
+            using (Bitmap bmp = new Bitmap(w, h))
+            {
+                using (Graphics g = Graphics.FromImage(bmp))
+                {
+                    IntPtr hdc = g.GetHdc();
+                    PrintWindow(m.Handle, hdc, 0);
+                    g.ReleaseHdc(hdc);
+                }
+                bmp.Save(path, System.Drawing.Imaging.ImageFormat.Png);
+            }
+            Console.WriteLine(label + "_size=" + w + "x" + h);
+            m.Close();
+            Application.DoEvents();
+        }
+        catch (Exception ex) { Console.WriteLine(label + "_error=" + ex.Message); }
+    }
+
     // ---------- 自检 ----------
     static int CheckMode()
     {
@@ -502,6 +755,7 @@ static class SleepTray
     static int Main(string[] args)
     {
         if (args.Length > 0 && args[0] == "-check") return CheckMode();
+        if (args.Length > 1 && args[0] == "-uishot") return UiShotMode(args[1]);
 
         // 非管理员 → 提权重启（首次 UAC 一次；之后开机由计划任务拉起，已是管理员）
         if (!IsUserAnAdmin())
@@ -521,6 +775,7 @@ static class SleepTray
             {
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
+                InitDpi();
                 Log("start");
 
                 form = new TrayForm();

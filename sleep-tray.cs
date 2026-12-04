@@ -407,11 +407,23 @@ static class SleepTray
         protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
         {
             ToolStripMenuItem item = e.Item as ToolStripMenuItem;
-            if (item == itemStatus) { e.TextColor = CBlue; base.OnRenderItemText(e); return; }
-            if (!e.Item.Enabled) e.TextColor = CDim;
-            else if (item != null && item.Checked) e.TextColor = CGreen;
-            else e.TextColor = CText;
-            base.OnRenderItemText(e);
+            Color color;
+            if (item == itemStatus) color = CBlue;
+            else if (!e.Item.Enabled) color = CDim;
+            else if (item != null && item.Checked) color = CGreen;
+            else color = CText;
+
+            // 以整行高度做垂直居中（默认绘制基于内容矩形，会偏上）
+            int textLeft = Math.Max(e.TextRectangle.X, Dpi(8));
+            Rectangle r = new Rectangle(
+                textLeft, 0,
+                Math.Max(1, e.Item.Width - textLeft - Dpi(10)),
+                e.Item.Height);
+
+            TextRenderer.DrawText(
+                e.Graphics, e.Text, e.TextFont, r, color,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine
+                | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
         }
 
         protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
@@ -426,7 +438,10 @@ static class SleepTray
             Rectangle r = e.ImageRectangle;
             int d = Math.Min(r.Width, r.Height) - Dpi(2);
             if (d < Dpi(8)) d = Dpi(14);
-            Rectangle circle = new Rectangle(r.X + (r.Width - d) / 2, r.Y + (r.Height - d) / 2, d, d);
+            Rectangle circle = new Rectangle(
+                r.X + (r.Width - d) / 2,
+                (e.Item.Height - d) / 2,   // 整行垂直居中
+                d, d);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             using (SolidBrush b = new SolidBrush(Color.FromArgb(38, 56, 30))) e.Graphics.FillEllipse(b, circle);
             using (Pen p = new Pen(CGreen, Math.Max(1.6f, Dpi(2) * 0.9f)))
@@ -491,7 +506,7 @@ static class SleepTray
     {
         ToolStripMenuItem it = new ToolStripMenuItem(text);
         it.ForeColor = CText;
-        it.Padding = new Padding(0, Dpi(5), 0, Dpi(5));
+        it.Padding = new Padding(0, Dpi(4), 0, Dpi(4));
         if (!string.IsNullOrEmpty(hint)) it.ToolTipText = hint;
         return it;
     }

@@ -65,6 +65,29 @@ static class SleepTray
     [DllImport("user32.dll")]
     static extern bool DestroyIcon(IntPtr hIcon);
 
+    // 菜单归属：GWL_HWNDPARENT = -8，把弹窗挂到隐藏窗体，避免任务栏给无主窗口留位置
+    const int GWL_HWNDPARENT = -8;
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)]
+    static extern IntPtr SetWindowLongPtr64(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongW", SetLastError = true)]
+    static extern int SetWindowLong32(IntPtr hWnd, int nIndex, int dwNewLong);
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW", SetLastError = true)]
+    static extern IntPtr GetWindowLongPtr64(IntPtr hWnd, int nIndex);
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW", SetLastError = true)]
+    static extern int GetWindowLong32(IntPtr hWnd, int nIndex);
+
+    static IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr value)
+    {
+        if (IntPtr.Size == 8) return SetWindowLongPtr64(hWnd, nIndex, value);
+        return new IntPtr(SetWindowLong32(hWnd, nIndex, value.ToInt32()));
+    }
+
+    static IntPtr GetWindowLongPtr(IntPtr hWnd, int nIndex)
+    {
+        if (IntPtr.Size == 8) return GetWindowLongPtr64(hWnd, nIndex);
+        return new IntPtr(GetWindowLong32(hWnd, nIndex));
+    }
+
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     struct NOTIFYICONDATA
     {
@@ -514,7 +537,7 @@ static class SleepTray
     static void BuildMenus()
     {
         // ===== 左键菜单：睡眠时间 =====
-        leftMenu = new ContextMenuStrip();
+        leftMenu = new ToolMenu();
         StyleMenu(leftMenu);
         leftMenu.Opening += delegate
         {
@@ -563,7 +586,7 @@ static class SleepTray
         leftMenu.Items.Add(mHint);
 
         // ===== 右键菜单：自启 / 电源设置 / 退出 =====
-        rightMenu = new ContextMenuStrip();
+        rightMenu = new ToolMenu();
         StyleMenu(rightMenu);
         rightMenu.Opening += delegate
         {
@@ -586,12 +609,8 @@ static class SleepTray
             Log("autostart -> " + (!exists));
             if (exists)
             {
-                // 关闭自启 = 本程序不该存在：提示后退出
-                ShowBalloon("已关闭开机自启，程序即将退出", false);
-                System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
-                t.Interval = 1500;
-                t.Tick += delegate { t.Stop(); ExitApp(); };
-                t.Start();
+                // 关闭自启只影响下次登录；本次继续在托盘里运行
+                ShowBalloon("已关闭开机自启：本次仍运行，下次登录不再启动", false);
             }
             else
             {
@@ -618,7 +637,8 @@ static class SleepTray
             try
             {
                 if (m.Visible) { m.Close(); return; }
-                m.Show(Cursor.Position);
+                m.Show(form, Cursor.Position);   // 必须带 owner：无主弹窗会被 Windows 算进任务栏
+                SetWindowLongPtr(m.Handle, GWL_HWNDPARENT, form.Handle);
             }
             catch (Exception ex) { Log("menu show failed: " + ex.Message); }
         });
@@ -633,6 +653,20 @@ static class SleepTray
     }
 
     // ---------- 隐藏窗口 ----------
+    // 菜单专用：创建时加 WS_EX_TOOLWINDOW，Windows 才不会给弹出菜单加任务栏按钮
+    class ToolMenu : ContextMenuStrip
+    {
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= 0x00000080;   // WS_EX_TOOLWINDOW
+                return cp;
+            }
+        }
+    }
+
     class TrayForm : Form
     {
         protected override void WndProc(ref Message m)
@@ -715,10 +749,14 @@ static class SleepTray
     {
         try
         {
-            m.Show(new Point(200, 200));
+            m.Show(form, new Point(200, 200));
+            SetWindowLongPtr(m.Handle, GWL_HWNDPARENT, form.Handle);
             Application.DoEvents();
             Thread.Sleep(250);
             Application.DoEvents();
+            Console.WriteLine(label + "_owner_ok=" + (GetWindowLongPtr(m.Handle, GWL_HWNDPARENT) == form.Handle));
+            long exStyle = GetWindowLongPtr(m.Handle, -20).ToInt64();
+            Console.WriteLine(label + "_toolwindow=" + ((exStyle & 0x80) != 0));
 
             RECT r;
             GetWindowRect(m.Handle, out r);

@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48">
+  <!-- 睡眠托盘图标：极光蓝紫渐变砖 + 白色月牙
+       月牙路径来自 Remix Icon（Apache-2.0），渐变与砖底为本项目自绘 -->
+  <defs>
+    <linearGradient id="aurora" x1="4" y1="2" x2="44" y2="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#5B8CFF"/>
+      <stop offset="1" stop-color="#A46BFF"/>
+    </linearGradient>
+  </defs>
+  <rect width="48" height="48" rx="11" fill="url(#aurora)"/>
+  <ellipse cx="24" cy="5" rx="27" ry="9" fill="#ffffff" opacity="0.10"/>
+  <path transform="translate(6,6) scale(1.5)" fill="#ffffff"
+        d="M11.3807 2.01886C9.91573 3.38768 9 5.3369 9 7.49999C9 11.6421 12.3579 15 16.5 15C18.6631 15 20.6123 14.0843 21.9811 12.6193C21.6613 17.8537 17.3149 22 12 22C6.47715 22 2 17.5228 2 12C2 6.68514 6.14629 2.33869 11.3807 2.01886Z"/>
+</svg>

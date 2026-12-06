@@ -1,4 +1,5 @@
 @echo off
+cd /d "%~dp0"
 rem Build sleep-tray.exe (requires .NET Framework 4.x, built into Win10/11)
 rem app.ico is embedded twice: as the exe icon (Explorer/shortcut) and as a resource (tray icon at runtime)
 "%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /optimize+ ^

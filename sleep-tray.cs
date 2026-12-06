@@ -620,7 +620,8 @@ static class SleepTray
         rightMenu.Items.Add(itemAutostart);
 
         ToolStripMenuItem mOpen = MakeItem("打开 Windows 电源设置", null);
-        mOpen.Click += delegate { try { Process.Start("ms-settings:power"); } catch { } };
+        // Windows 11 的「电源和电池」页 URI；旧的 ms-settings:power 会退回设置首页
+        mOpen.Click += delegate { try { Process.Start("ms-settings:powersleep"); } catch { } };
         rightMenu.Items.Add(mOpen);
 
         rightMenu.Items.Add(new ToolStripSeparator());

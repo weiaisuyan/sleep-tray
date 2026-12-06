@@ -10,7 +10,7 @@
 //   2. 程序以管理员运行（改电源需要管理员权限）；为避免 UIPI 拦截 explorer 发来的托盘消息，
 //      自建隐藏窗口并用 ChangeWindowMessageFilterEx 放行托盘消息，点击才能响应。
 //   3. 开机自启 = 计划任务 \SleepTrayPower（登录触发、最高权限、电池可用、无执行时限）。
-//      勾选创建任务，取消删除任务并退出程序（没开自启就不该有托盘）。
+//      勾选创建任务；取消只删任务，本次继续运行，下次登录不再启动。
 //
 // 编译（需 app.ico 与源码同目录）：
 //   C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /optimize+
@@ -27,6 +27,13 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
+
+[assembly: AssemblyTitle("睡眠托盘")]
+[assembly: AssemblyProduct("sleep-tray")]
+[assembly: AssemblyDescription("笔记本插电睡眠时长托盘工具")]
+[assembly: AssemblyVersion("1.1.1.0")]
+[assembly: AssemblyFileVersion("1.1.1.0")]
+[assembly: AssemblyInformationalVersion("1.1.1")]
 
 static class SleepTray
 {
